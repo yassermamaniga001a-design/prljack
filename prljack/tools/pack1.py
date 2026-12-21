@@ -6,6 +6,7 @@ from Crypto.Util.Padding import pad
 
 src, ph, yh = sys.argv[1:4]
 pe = bytearray(open(src, "rb").read())
+sha = hashlib.sha256(bytes(pe)).digest()
 
 HDR = min(4096, len(pe))
 k2 = os.urandom(32)
@@ -14,7 +15,6 @@ for i in range(HDR):
 
 k1, iv1 = os.urandom(32), os.urandom(16)
 ct = AES.new(k1, AES.MODE_CBC, iv1).encrypt(pad(bytes(pe), 16))
-sha = hashlib.sha256(bytes(pe)).digest()
 
 def ba(n, b): return f"static const unsigned char {n}[] = {{{','.join(f'0x{x:02X}' for x in b)}}};\n"
 def wstr(n, s):
