@@ -28,6 +28,9 @@
 #define USE_ELEVATION      1
 #define MIN_BUILD          19041
 
+#define HAVE_BYOVD         1
+#define BYOVD_PROTECT      1
+
 static inline int PctToIntensity(int pct) {
     int v = (pct * INTENSITY_MAX + 50) / 100;
     return v < 1 ? 1 : (v > INTENSITY_MAX ? INTENSITY_MAX : v);
